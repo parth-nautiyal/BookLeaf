@@ -17,6 +17,7 @@ process.env.JWT_SECRET = 'ticket-create-test-secret-at-least-32-characters';
 process.env.CLIENT_URL = 'http://localhost:5173';
 
 const userId = new Types.ObjectId('507f1f77bcf86cd799439011');
+const adminUserId = new Types.ObjectId('507f1f77bcf86cd799439016');
 const authorId = new Types.ObjectId('507f1f77bcf86cd799439012');
 const bookId = new Types.ObjectId('507f1f77bcf86cd799439013');
 const ticketId = new Types.ObjectId('507f1f77bcf86cd799439014');
@@ -49,7 +50,7 @@ function createAuthorToken(): string {
 
 function createAdminToken(): string {
   return jwt.sign(
-    { sub: userId.toString(), role: 'admin' },
+    { sub: adminUserId.toString(), role: 'admin' },
     getRuntimeConfig().jwtSecret,
     { algorithm: 'HS256' },
   );
@@ -58,7 +59,7 @@ function createAdminToken(): string {
 function mockAdminAuthentication(context: TestContext): void {
   context.mock.method(User, 'findById', () => ({
     select: async () => ({
-      _id: userId,
+      _id: adminUserId,
       email: 'admin@example.com',
       role: 'admin',
       author: null,
@@ -265,6 +266,129 @@ function mockAuthorAuthentication(context: TestContext): void {
   }));
 }
 
+function mockAdminAndAuthorAuthentication(context: TestContext): void {
+  context.mock.method(User, 'findById', (id: string) => ({
+    select: async () =>
+      id === adminUserId.toString()
+        ? {
+            _id: adminUserId,
+            email: 'admin@example.com',
+            role: 'admin',
+            author: null,
+          }
+        : {
+            _id: userId,
+            email: 'author@example.com',
+            role: 'author',
+            author: authorId,
+          },
+  }));
+  context.mock.method(Author, 'findById', () => ({
+    select: () => ({
+      lean: async () => ({ authorId: 'AUTH001' }),
+    }),
+  }));
+  context.mock.method(Author, 'findOne', (filter: { authorId?: string }) => ({
+    select: () => ({
+      lean: async () =>
+        filter.authorId === 'AUTH001' ? { _id: authorId } : null,
+    }),
+  }));
+}
+
+function createConversationTicket() {
+  return new Ticket({
+    _id: ticketId,
+    author: authorId,
+    book: bookId,
+    subject: 'Royalty question',
+    description: 'Please explain my royalty statement.',
+    category: 'Royalty & Payments',
+    priority: 'High',
+    status: 'Open',
+    assignedTo: adminUserId,
+    aiSuggestions: { draftResponse: 'Private AI draft' },
+    messages: [
+      {
+        sender: adminUserId,
+        senderRole: 'admin',
+        type: 'internal_note',
+        content: 'Existing private note.',
+      },
+    ],
+    createdAt,
+    updatedAt: createdAt,
+  });
+}
+
+function ticketView(ticket: ReturnType<typeof createConversationTicket>) {
+  const document = ticket.toObject();
+
+  return {
+    ...document,
+    book: {
+      _id: bookId,
+      title: 'The Sample Book',
+      isbn: '9780000000001',
+    },
+    messages: ticket.messages.map((message) => ({
+      _id: message._id,
+      sender: message.sender,
+      senderRole: message.senderRole,
+      type: message.type,
+      content: message.content,
+      createdAt: message.createdAt,
+    })),
+  };
+}
+
+function mockConversationTicket(
+  context: TestContext,
+  ticket: ReturnType<typeof createConversationTicket>,
+): void {
+  context.mock.method(Ticket, 'findById', (id: string) =>
+    id === ticketId.toString() ? ticket : null,
+  );
+  context.mock.method(ticket, 'save', async () => {
+    const newMessage = ticket.messages[ticket.messages.length - 1];
+    newMessage.createdAt = createdAt;
+    newMessage.updatedAt = createdAt;
+    ticket.updatedAt = createdAt;
+    return ticket;
+  });
+  context.mock.method(
+    Ticket,
+    'findOne',
+    (filter: { _id?: string; author?: Types.ObjectId }) => ({
+      select: () => ({
+        populate: () => ({
+          lean: async () =>
+            filter._id === ticketId.toString() &&
+            filter.author?.toString() === authorId.toString()
+              ? ticketView(ticket)
+              : null,
+        }),
+      }),
+    }),
+  );
+  context.mock.method(
+    Ticket,
+    'find',
+    (filter: { author?: Types.ObjectId }) => ({
+      select: () => ({
+        populate: () => ({
+          sort: () => ({
+            lean: async () =>
+              filter.author?.toString() === authorId.toString()
+                ? [ticketView(ticket)]
+                : [],
+          }),
+        }),
+      }),
+    }),
+  );
+}
+
 function mockTicketCreation(
   context: TestContext,
   book: { _id: Types.ObjectId } | null,
@@ -358,6 +482,275 @@ async function getTicket(
     headers: token ? { cookie: `bookleaf_auth=${token}` } : {},
   });
 }
+
+async function postAdminMessage(
+  baseUrl: string,
+  ticket: string,
+  endpoint: 'responses' | 'internal-notes',
+  body: unknown,
+  token?: string,
+): Promise<Response> {
+  return fetch(`${baseUrl}/api/v1/tickets/${ticket}/${endpoint}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { cookie: `bookleaf_auth=${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+async function getTicketList(
+  baseUrl: string,
+  token: string,
+): Promise<Response> {
+  return fetch(`${baseUrl}/api/v1/tickets`, {
+    headers: { cookie: `bookleaf_auth=${token}` },
+  });
+}
+
+test('admin message endpoints reject unauthenticated requests', async () => {
+  await withServer(async (baseUrl) => {
+    for (const endpoint of ['responses', 'internal-notes'] as const) {
+      const response = await postAdminMessage(
+        baseUrl,
+        ticketId.toString(),
+        endpoint,
+        { content: 'A message' },
+      );
+
+      assert.equal(response.status, 401);
+      assert.equal((await response.json()).error.code, 'UNAUTHENTICATED');
+    }
+  });
+});
+
+test('admin message endpoints deny authors', async (context) => {
+  mockAuthorAuthentication(context);
+
+  await withServer(async (baseUrl) => {
+    for (const endpoint of ['responses', 'internal-notes'] as const) {
+      const response = await postAdminMessage(
+        baseUrl,
+        ticketId.toString(),
+        endpoint,
+        { content: 'A message' },
+        createAuthorToken(),
+      );
+
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).error.code, 'FORBIDDEN');
+    }
+  });
+});
+
+test('admin public response is stored using authenticated sender data and visible in author ticket details', async (context) => {
+  mockAdminAndAuthorAuthentication(context);
+  const ticket = createConversationTicket();
+  mockConversationTicket(context, ticket);
+  const content = 'We are checking your royalty statement.';
+
+  await withServer(async (baseUrl) => {
+    const response = await postAdminMessage(
+      baseUrl,
+      ticketId.toString(),
+      'responses',
+      {
+        content: `  ${content}  `,
+      },
+      createAdminToken(),
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 201);
+    assert.equal(body.message.type, 'public_reply');
+    assert.equal(body.message.content, content);
+
+    const savedMessage = ticket.messages[ticket.messages.length - 1];
+    assert.equal(savedMessage.sender.toString(), adminUserId.toString());
+    assert.equal(savedMessage.senderRole, 'admin');
+    assert.equal(savedMessage.type, 'public_reply');
+    assert.equal(savedMessage.content, content);
+
+    const detailsResponse = await getTicket(
+      baseUrl,
+      ticketId.toString(),
+      createAuthorToken(),
+    );
+    const detailsBody = await detailsResponse.json();
+
+    assert.equal(detailsResponse.status, 200);
+    assert.deepEqual(detailsBody.ticket.messages, [
+      {
+        senderRole: 'admin',
+        content,
+        createdAt: createdAt.toISOString(),
+      },
+    ]);
+    assert.equal(
+      JSON.stringify(detailsBody).includes('Existing private note.'),
+      false,
+    );
+    assert.equal(
+      JSON.stringify(detailsBody).includes(adminUserId.toString()),
+      false,
+    );
+  });
+});
+
+test('admin internal note is stored with authenticated sender data and excluded from author detail and list', async (context) => {
+  mockAdminAndAuthorAuthentication(context);
+  const ticket = createConversationTicket();
+  mockConversationTicket(context, ticket);
+  const content = 'Private investigation notes.';
+
+  await withServer(async (baseUrl) => {
+    const response = await postAdminMessage(
+      baseUrl,
+      ticketId.toString(),
+      'internal-notes',
+      { content },
+      createAdminToken(),
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 201);
+    assert.equal(body.message.type, 'internal_note');
+
+    const savedMessage = ticket.messages[ticket.messages.length - 1];
+    assert.equal(savedMessage.sender.toString(), adminUserId.toString());
+    assert.equal(savedMessage.senderRole, 'admin');
+    assert.equal(savedMessage.type, 'internal_note');
+    assert.equal(savedMessage.content, content);
+
+    const detailsResponse = await getTicket(
+      baseUrl,
+      ticketId.toString(),
+      createAuthorToken(),
+    );
+    const detailsBody = await detailsResponse.json();
+    assert.equal(detailsResponse.status, 200);
+    assert.deepEqual(detailsBody.ticket.messages, []);
+    assert.equal(JSON.stringify(detailsBody).includes(content), false);
+
+    const listResponse = await getTicketList(baseUrl, createAuthorToken());
+    const listBody = await listResponse.json();
+    assert.equal(listResponse.status, 200);
+    assert.equal(JSON.stringify(listBody).includes(content), false);
+    assert.equal(JSON.stringify(listBody).includes('internal_note'), false);
+  });
+});
+
+test('admin message validation rejects empty, whitespace-only, and unexpected fields', async (context) => {
+  mockAdminAuthentication(context);
+  const ticket = createConversationTicket();
+  mockConversationTicket(context, ticket);
+
+  await withServer(async (baseUrl) => {
+    for (const body of [
+      {},
+      { content: '' },
+      { content: '   ' },
+      {
+        content: 'A message',
+        sender: userId.toString(),
+        role: 'author',
+        type: 'internal_note',
+      },
+    ]) {
+      const response = await postAdminMessage(
+        baseUrl,
+        ticketId.toString(),
+        'responses',
+        body,
+        createAdminToken(),
+      );
+
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).error.code, 'VALIDATION_ERROR');
+    }
+
+    assert.equal(ticket.messages.length, 1);
+  });
+});
+
+test('admin messages accept long content below the existing request-size limit', async (context) => {
+  mockAdminAuthentication(context);
+  const ticket = createConversationTicket();
+  mockConversationTicket(context, ticket);
+  const content = 'x'.repeat(20_000);
+
+  await withServer(async (baseUrl) => {
+    const response = await postAdminMessage(
+      baseUrl,
+      ticketId.toString(),
+      'responses',
+      { content },
+      createAdminToken(),
+    );
+
+    assert.equal(response.status, 201);
+    assert.equal(ticket.messages[1].content, content);
+  });
+});
+
+test('admin message endpoints reject invalid ticket IDs', async (context) => {
+  mockAdminAuthentication(context);
+
+  await withServer(async (baseUrl) => {
+    for (const endpoint of ['responses', 'internal-notes'] as const) {
+      const response = await postAdminMessage(
+        baseUrl,
+        'not-an-object-id',
+        endpoint,
+        { content: 'A message' },
+        createAdminToken(),
+      );
+
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).error.code, 'INVALID_TICKET_ID');
+    }
+  });
+});
+
+test('admin message endpoints return not found for nonexistent tickets', async (context) => {
+  mockAdminAuthentication(context);
+  context.mock.method(Ticket, 'findById', () => null);
+
+  await withServer(async (baseUrl) => {
+    for (const endpoint of ['responses', 'internal-notes'] as const) {
+      const response = await postAdminMessage(
+        baseUrl,
+        ticketId.toString(),
+        endpoint,
+        { content: 'A message' },
+        createAdminToken(),
+      );
+      const body = await response.json();
+
+      assert.equal(response.status, 404);
+      assert.deepEqual(body.error, {
+        code: 'TICKET_NOT_FOUND',
+        message: 'Ticket not found',
+      });
+    }
+  });
+});
+
+test('admin message endpoints retain the existing 100 KB request-body limit', async () => {
+  await withServer(async (baseUrl) => {
+    const response = await postAdminMessage(
+      baseUrl,
+      ticketId.toString(),
+      'responses',
+      { content: 'x'.repeat(101 * 1024) },
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 400);
+    assert.equal(body.error.code, 'PAYLOAD_TOO_LARGE');
+  });
+});
 
 test('GET /api/v1/tickets/:id rejects unauthenticated requests', async () => {
   await withServer(async (baseUrl) => {

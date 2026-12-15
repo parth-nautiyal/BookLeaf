@@ -2,9 +2,10 @@
 
 This TypeScript backend provides an Express server, MongoDB connection,
 Author/Book/User/Ticket models, authentication routes, author book and ticket
-creation endpoints, a Zod-validated sample-data seed script, tests, and a
-database-backed health check. Ticket listing, details, conversations, AI
-features, and a frontend are not implemented yet.
+creation/listing/detail endpoints, admin ticket response and internal-note
+endpoints, a Zod-validated sample-data seed script, tests, and a database-backed
+health check. Ticket assignment/status management, AI features, and a frontend
+are not implemented yet.
 
 ## Prerequisites
 
@@ -127,8 +128,20 @@ health check.
   `id`, `bookId` (or `null`), subject, description, status, nullable category
   and priority, and timestamps.
 
-Ticket list/detail endpoints, conversation replies, and internal-note handling
-are not implemented yet.
+## Admin ticket responses and internal notes
+
+- `POST /api/v1/tickets/:id/responses` requires an authenticated admin and
+  accepts `{ "content": "..." }` to add a public reply visible in the author's
+  ticket details.
+- `POST /api/v1/tickets/:id/internal-notes` requires an authenticated admin
+  and accepts the same body shape to add a private internal note.
+- Both endpoints reject empty or whitespace-only content and unexpected
+  request fields. Sender identity, role, and message type are assigned by the
+  server, not accepted from the client.
+- There is no separate per-message character limit. The existing Express JSON
+  parser limits the total request body to 100 KB.
+- Author-facing ticket details include `public_reply` messages only; internal
+  notes are excluded.
 
 The authentication cookie uses `SameSite=Lax`, is secure only in production,
 and expires with the configured `JWT_EXPIRES_IN` lifetime. Logout clears the

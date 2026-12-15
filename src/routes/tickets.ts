@@ -1,6 +1,7 @@
-import express from 'express';
+import express, { type RequestHandler } from 'express';
 import { errorCodes } from '../constants/errors';
 import { errorMessages } from '../constants/errorMessages';
+import type { TicketMessageType } from '../constants/ticket';
 import { AppError } from '../errors/AppError';
 import { asyncHandler } from '../middleware/asyncHandler';
 import { requireAuth, requireRole } from '../middleware/auth';
@@ -10,21 +11,91 @@ import Author from '../models/Author';
 import Book from '../models/Book';
 import Ticket from '../models/Ticket';
 import {
+  adminTicketMessageSchema,
+  type AdminTicketMessageInput,
+} from '../schemas/adminTicketMessage';
+import {
   createTicketSchema,
   type CreateTicketInput,
 } from '../schemas/createTicket';
 
 const router = express.Router();
 
+function validateTicketId(ticketId: string): string {
+  if (!/^[a-f\d]{24}$/i.test(ticketId) || !Types.ObjectId.isValid(ticketId)) {
+    throw new AppError(400, 'INVALID_TICKET_ID', 'Ticket ID is invalid');
+  }
+
+  return ticketId;
+}
+
+function createAdminMessageHandler(type: TicketMessageType): RequestHandler {
+  return asyncHandler(async (request, response) => {
+    const ticketId = validateTicketId(request.params.id);
+    const authenticatedUser = request.authenticatedUser;
+
+    if (!authenticatedUser) {
+      throw new AppError(
+        401,
+        errorCodes.unauthenticated,
+        'Authentication is required',
+      );
+    }
+
+    const ticket = await Ticket.findById(ticketId);
+
+    if (!ticket) {
+      throw new AppError(
+        404,
+        errorCodes.ticketNotFound,
+        errorMessages.ticketNotFound,
+      );
+    }
+
+    const { content } = request.body as AdminTicketMessageInput;
+    ticket.messages.push({
+      sender: new Types.ObjectId(authenticatedUser.id),
+      senderRole: authenticatedUser.role,
+      type,
+      content,
+    });
+    await ticket.save();
+
+    const message = ticket.messages[ticket.messages.length - 1];
+
+    return response.status(201).json({
+      message: {
+        id: message._id.toString(),
+        type: message.type,
+        content: message.content,
+        createdAt: message.createdAt,
+      },
+    });
+  });
+}
+
+router.post(
+  '/:id/responses',
+  requireAuth,
+  requireRole('admin'),
+  validateBody(adminTicketMessageSchema),
+  createAdminMessageHandler('public_reply'),
+);
+
+router.post(
+  '/:id/internal-notes',
+  requireAuth,
+  requireRole('admin'),
+  validateBody(adminTicketMessageSchema),
+  createAdminMessageHandler('internal_note'),
+);
+
 router.get(
   '/:id',
   requireAuth,
   requireRole('author'),
   asyncHandler(async (request, response) => {
-    const ticketId = request.params.id;
-    if (!/^[a-f\d]{24}$/i.test(ticketId) || !Types.ObjectId.isValid(ticketId)) {
-      throw new AppError(400, 'INVALID_TICKET_ID', 'Ticket ID is invalid');
-    }
+    const ticketId = validateTicketId(request.params.id);
 
     const authenticatedUser = request.authenticatedUser;
 
