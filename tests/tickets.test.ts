@@ -95,6 +95,28 @@ interface TicketDetailFixture extends ListedTicketFixture {
   }[];
 }
 
+interface AdminQueueTicketFixture {
+  _id: Types.ObjectId;
+  subject: string;
+  description: string;
+  status: string;
+  category: string | null;
+  priority: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  author: {
+    authorId: string;
+    name: string;
+    email: string;
+    phone: string;
+  } | null;
+  book: { _id: Types.ObjectId; title: string; isbn: string } | null;
+  assignedTo: Types.ObjectId;
+  messages: { type: string; content: string }[];
+  aiSuggestions: { draftResponse: string };
+  __v: number;
+}
+
 function createListedTicket(
   owner: Types.ObjectId,
   ticketCreatedAt: Date,
@@ -120,6 +142,79 @@ function createListedTicket(
     ],
     aiSuggestions: { draftResponse: 'Private AI draft' },
     __v: 0,
+  };
+}
+
+function createAdminQueueTicket(
+  authorId: string,
+  authorName: string,
+  book: AdminQueueTicketFixture['book'] = {
+    _id: bookId,
+    title: 'The Sample Book',
+    isbn: '9780000000001',
+  },
+): AdminQueueTicketFixture {
+  return {
+    _id: new Types.ObjectId(),
+    subject: 'Royalty question',
+    description: 'Please explain my royalty statement.',
+    status: 'Open',
+    category: 'Royalty & Payments',
+    priority: 'High',
+    createdAt,
+    updatedAt: createdAt,
+    author: {
+      authorId,
+      name: authorName,
+      email: `${authorId.toLowerCase()}@example.com`,
+      phone: '555-0100',
+    },
+    book,
+    assignedTo: adminUserId,
+    messages: [
+      { type: 'internal_note', content: 'Private internal discussion.' },
+    ],
+    aiSuggestions: { draftResponse: 'Private AI draft.' },
+    __v: 0,
+  };
+}
+
+function mockAdminTicketQueue(
+  context: TestContext,
+  tickets: AdminQueueTicketFixture[],
+): {
+  filter: Record<string, never>;
+  selectedFields: () => string;
+  populatedFields: () => [string, string][];
+} {
+  const filter: Record<string, never> = {};
+  let selectedFields = '';
+  const populatedFields: [string, string][] = [];
+
+  context.mock.method(Ticket, 'find', (query: typeof filter) => {
+    Object.assign(filter, query);
+    return {
+      select: (fields: string) => {
+        selectedFields = fields;
+        return {
+          populate: (path: string, fieldsToPopulate: string) => {
+            populatedFields.push([path, fieldsToPopulate]);
+            return {
+              populate: (bookPath: string, bookFields: string) => {
+                populatedFields.push([bookPath, bookFields]);
+                return { lean: async () => tickets };
+              },
+            };
+          },
+        };
+      },
+    };
+  });
+
+  return {
+    filter,
+    selectedFields: () => selectedFields,
+    populatedFields: () => populatedFields,
   };
 }
 
@@ -508,6 +603,117 @@ async function getTicketList(
     headers: { cookie: `bookleaf_auth=${token}` },
   });
 }
+
+async function getAdminTicketQueue(
+  baseUrl: string,
+  token?: string,
+): Promise<Response> {
+  return fetch(`${baseUrl}/api/v1/admin/tickets`, {
+    headers: token ? { cookie: `bookleaf_auth=${token}` } : {},
+  });
+}
+
+test('GET /api/v1/admin/tickets allows admins to see tickets across authors with safe fields', async (context) => {
+  mockAdminAuthentication(context);
+  const firstTicket = createAdminQueueTicket('AUTH001', 'Asha Rao');
+  const secondTicket = createAdminQueueTicket('AUTH002', 'Ravi Shah', null);
+  const queue = mockAdminTicketQueue(context, [firstTicket, secondTicket]);
+
+  await withServer(async (baseUrl) => {
+    const response = await getAdminTicketQueue(baseUrl, createAdminToken());
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(queue.filter, {});
+    assert.equal(
+      queue.selectedFields(),
+      'subject description status category priority author book createdAt updatedAt',
+    );
+    assert.deepEqual(queue.populatedFields(), [
+      ['author', 'authorId name'],
+      ['book', 'title'],
+    ]);
+    assert.deepEqual(body, {
+      tickets: [
+        {
+          id: firstTicket._id.toString(),
+          subject: firstTicket.subject,
+          description: firstTicket.description,
+          status: firstTicket.status,
+          category: firstTicket.category,
+          priority: firstTicket.priority,
+          createdAt: createdAt.toISOString(),
+          updatedAt: createdAt.toISOString(),
+          author: { authorId: 'AUTH001', name: 'Asha Rao' },
+          book: { id: bookId.toString(), title: 'The Sample Book' },
+        },
+        {
+          id: secondTicket._id.toString(),
+          subject: secondTicket.subject,
+          description: secondTicket.description,
+          status: secondTicket.status,
+          category: secondTicket.category,
+          priority: secondTicket.priority,
+          createdAt: createdAt.toISOString(),
+          updatedAt: createdAt.toISOString(),
+          author: { authorId: 'AUTH002', name: 'Ravi Shah' },
+          book: null,
+        },
+      ],
+    });
+
+    const serialized = JSON.stringify(body);
+    for (const privateValue of [
+      'email',
+      'phone',
+      '555-0100',
+      'isbn',
+      '9780000000001',
+      'assignedTo',
+      'Private internal discussion.',
+      'internal_note',
+      'Private AI draft.',
+      'aiSuggestions',
+      '__v',
+    ]) {
+      assert.equal(serialized.includes(privateValue), false, privateValue);
+    }
+  });
+});
+
+test('GET /api/v1/admin/tickets rejects unauthenticated requests', async () => {
+  await withServer(async (baseUrl) => {
+    const response = await getAdminTicketQueue(baseUrl);
+    const body = await response.json();
+
+    assert.equal(response.status, 401);
+    assert.equal(body.error.code, 'UNAUTHENTICATED');
+  });
+});
+
+test('GET /api/v1/admin/tickets rejects authors', async (context) => {
+  mockAuthorAuthentication(context);
+
+  await withServer(async (baseUrl) => {
+    const response = await getAdminTicketQueue(baseUrl, createAuthorToken());
+    const body = await response.json();
+
+    assert.equal(response.status, 403);
+    assert.equal(body.error.code, 'FORBIDDEN');
+  });
+});
+
+test('GET /api/v1/admin/tickets returns an empty list when no tickets exist', async (context) => {
+  mockAdminAuthentication(context);
+  mockAdminTicketQueue(context, []);
+
+  await withServer(async (baseUrl) => {
+    const response = await getAdminTicketQueue(baseUrl, createAdminToken());
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { tickets: [] });
+  });
+});
 
 test('admin message endpoints reject unauthenticated requests', async () => {
   await withServer(async (baseUrl) => {
